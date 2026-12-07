@@ -24,7 +24,68 @@ def label_failures(df: pd.DataFrame) -> tuple[pd.Series, str]:
     return df["level"].eq("WARN"), "WARN lines (weak label)"
 
 
-def evaluate(df: pd.DataFrame, events_df: pd.DataFrame) -> dict:
+def load_ground_truth(log_path) -> list | None:
+    """`<name>.log` -> `<name>.ground_truth.json` next to it (Fault Lab contract, SPEC 11.1)."""
+    import json
+    from pathlib import Path
+    p = Path(log_path).with_suffix(".ground_truth.json")
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def _alerts(events_df: pd.DataFrame) -> pd.DataFrame:
+    if events_df.empty:
+        return events_df
+    a = events_df[~events_df["is_normal_spike"]].copy()
+    a["ws"], a["we"] = pd.to_datetime(a["window_start"]), pd.to_datetime(a["window_end"])
+    return a
+
+
+def evaluate_ground_truth(events_df: pd.DataFrame, gt: list) -> dict:
+    """Scenario-level scoring against ground truth.
+    - failure caught early: an alert whose window ENDS in [onset, failure_time]; lead = failure_time - first such end
+    - precision: alerts that overlap some failure's [onset, failure_time] / all alerts
+    - benign false alarms: alerts overlapping a benign scenario's [start, end]  (target: 0)"""
+    a = _alerts(events_df)
+    fails = [g for g in gt if g["type"] == "failure"]
+    benign = [g for g in gt if g["type"] == "benign"]
+    ts = lambda s: pd.Timestamp(s).tz_convert("UTC") if pd.Timestamp(s).tzinfo else pd.Timestamp(s, tz="UTC")
+    leads, useful = [], pd.Series(False, index=a.index)
+    for f in fails:
+        on, ft = ts(f["onset"]), ts(f["failure_time"])
+        if a.empty:
+            continue
+        useful |= (a["we"] > on) & (a["ws"] <= ft)
+        early = a[(a["we"] >= on) & (a["we"] <= ft)]
+        if not early.empty:
+            leads.append((ft - early["we"].min()).total_seconds() / 60)
+    false_benign = 0
+    for b in benign:
+        if not a.empty:
+            false_benign += int(((a["we"] > ts(b["start"])) & (a["ws"] < ts(b["end"]))).sum())
+    n = len(a)
+    return {"label_source": "ground_truth.json", "incidents": len(fails), "incidents_caught_early": len(leads),
+            "precision": round(float(useful.sum()) / n, 3) if n else 0.0,
+            "recall": round(len(leads) / len(fails), 3) if fails else None,
+            "lead_time_min": round(float(pd.Series(leads).median()), 2) if leads else None,
+            "benign_scenarios": len(benign), "benign_false_alarms": false_benign if benign else None}
+
+
+def naive_volume_events(feats: pd.DataFrame) -> pd.DataFrame:
+    """Baseline a judge would build in 5 minutes: alert when a service's line count > mean + 3 sigma."""
+    if feats.empty:
+        return pd.DataFrame()
+    stats = feats.groupby(["dataset", "service"])["count"].transform
+    hit = feats[feats["count"] > stats("mean") + 3 * stats("std").fillna(0)]
+    return pd.DataFrame({"dataset": hit["dataset"], "service": hit["service"],
+                         "window_start": hit["window"].map(pd.Timestamp.isoformat),
+                         "window_end": (hit["window"] + pd.to_timedelta(hit["freq"])).map(pd.Timestamp.isoformat),
+                         "is_normal_spike": False}).reset_index(drop=True)
+
+
+def evaluate(df: pd.DataFrame, events_df: pd.DataFrame, ground_truth: list | None = None) -> dict:
+    """Ground truth wins when present (Fault Lab); otherwise weak labels from the logs themselves."""
+    if ground_truth:
+        return evaluate_ground_truth(events_df, ground_truth)
     labels, source = label_failures(df)
     if not labels.any():
         return {"label_source": "none found", "precision": None, "recall": None, "lead_time_min": None}
@@ -74,19 +135,31 @@ if __name__ == "__main__":
     from .detector import detect, events_to_df
     from .parser import parse_file
 
+    from pathlib import Path
+
     files = {"Mock": "data/mock/mock_50.log", "HDFS": "data/raw/HDFS_2k.log", "OpenStack": "data/raw/OpenStack_2k.log"}
+    files.update({f"Lab:{p.stem}": str(p) for p in sorted(Path("data/faultlab").glob("*.log"))})
     rows = []
+
+    def row(name, method, ed, m, ms):
+        suppressed = int(ed["is_normal_spike"].sum()) if "is_normal_spike" in ed and not ed.empty else 0
+        alerts = int((~ed["is_normal_spike"]).sum()) if not ed.empty else 0
+        return {"dataset": name, "method": method, "labels": "GT" if m["label_source"] == "ground_truth.json" else "weak",
+                "P": m["precision"], "R": m["recall"], "early": f"{m['incidents_caught_early']}/{m['incidents']}",
+                "lead_min": m["lead_time_min"], "benign_FA": m.get("benign_false_alarms"),
+                "alerts": alerts, "suppressed": suppressed, "ms": round(ms, 1)}
+
     for name, path in files.items():
         df, _ = parse_file(path)
-        for causal in (False, True):
+        gt = load_ground_truth(path)
+        for causal in (True, False):
             t0 = time.perf_counter()
-            ev, _ = detect(df, causal=causal)
+            ev, feats = detect(df, causal=causal)
             ms = (time.perf_counter() - t0) * 1000
             ed = events_to_df(ev)
-            m = evaluate(df, ed)
-            rows.append({"dataset": name, "baseline": "rolling" if causal else "global",
-                         "P": m["precision"], "R": m["recall"],
-                         "early": f"{m['incidents_caught_early']}/{m['incidents']}", "lead_min": m["lead_time_min"],
-                         "real": int((~ed["is_normal_spike"]).sum()) if not ed.empty else 0,
-                         "spikes": int(ed["is_normal_spike"].sum()) if not ed.empty else 0, "ms": round(ms, 1)})
+            rows.append(row(name, "LogPulse " + ("causal" if causal else "global"), ed, evaluate(df, ed, gt), ms))
+        naive = naive_volume_events(feats)
+        rows.append(row(name, "Naive volume 3σ", naive, evaluate(df, naive, gt), 0.0))
     print(pd.DataFrame(rows).to_string(index=False))
+    print("\nP/R/early on 'weak' rows use labels derived from the logs (SPEC §2); 'GT' rows use ground_truth.json."
+          "\nbenign_FA = alerts raised inside a benign surge (target 0). Lead = minutes before failure (median).")
