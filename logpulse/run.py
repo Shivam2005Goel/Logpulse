@@ -5,6 +5,7 @@ import time
 
 import pandas as pd
 
+from logpulse.agents.correlator import correlate
 from logpulse.agents.detector import detect
 from logpulse.agents.parser import parse_to_parquet, profile
 from logpulse.core import config
@@ -42,6 +43,7 @@ def run(name: str, verbose: bool = False) -> RunSummary:
     (out / "anomalies.json").write_text(json.dumps([a.model_dump(mode="json") for a in anomalies], indent=1))
     scores.to_parquet(out / "session_scores.parquet", index=False)
     result = step("eval", lambda: evaluate(name, scores))
+    incidents, corr = step("correlate", lambda: correlate(name, anomalies))
 
     ga = None
     if "templates_truth" in cfg and cfg["templates_truth"].exists():  # Loghub truth: scoring only, never input
@@ -55,6 +57,7 @@ def run(name: str, verbose: bool = False) -> RunSummary:
         anomalies_window=sum(a.kind == "window" for a in anomalies),
         anomalies_session_flagged=int(scores["is_anomaly"].sum()) if not scores.empty else 0,
         anomalies_in_json=len(anomalies), grouping_accuracy=ga, eval=result,
+        incidents=len(incidents), graph_backend=corr["backend"],
         ms=ms | {"total": round(sum(ms.values()), 1)})
     (out / "run_summary.json").write_text(summary.model_dump_json(indent=2))
     return summary

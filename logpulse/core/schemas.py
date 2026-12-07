@@ -43,6 +43,29 @@ class Anomaly(BaseModel):
     evidence: Evidence
 
 
+class TimelineItem(BaseModel):
+    anomaly_id: str
+    service: str
+    signal: str
+    window_start: datetime
+    severity: Literal["low", "med", "high"]
+    evidence: list[str] = Field(max_length=5)
+
+
+class Incident(BaseModel):
+    id: str
+    anomaly_ids: list[str]
+    services: list[str]
+    entities: list[str]
+    start: datetime
+    end: datetime
+    root_cause_service: str
+    root_anomaly_id: str
+    timeline: list[TimelineItem]
+    severity: Literal["low", "med", "high"]
+    backend: Literal["neo4j", "networkx"]
+
+
 class EvalResult(BaseModel):
     dataset: str
     unit: str
@@ -71,4 +94,6 @@ class RunSummary(BaseModel):
     anomalies_in_json: int
     grouping_accuracy: float | None = None
     eval: EvalResult | None = None
+    incidents: int | None = None
+    graph_backend: str | None = None
     ms: dict[str, float]

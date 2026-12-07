@@ -1,0 +1,9 @@
+# Correlation (phase 7, specs/correlation.md). CLAUDE.md: ask before changing these.
+near_windows: 2            # two anomalies are NEAR if their windows are <= this many windows apart
+entity_patterns:           # entities pulled from window-anomaly evidence lines (session anomalies carry their own)
+  - 'blk_-?\d+'
+  - 'req-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+  - '\[instance: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\]'
+max_timeline: 50           # timeline items kept per incident (all ids are always kept)
+max_entities: 50
+neo4j_timeout_s: 3

@@ -46,6 +46,10 @@ def detection() -> dict:
     return _yaml("detection.yaml")
 
 
+def correlation() -> dict:
+    return _yaml("correlation.yaml")
+
+
 def artifacts(name: str) -> Path:
     p = ROOT / "artifacts" / name
     p.mkdir(parents=True, exist_ok=True)
