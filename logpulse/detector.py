@@ -17,8 +17,14 @@ from sklearn.ensemble import IsolationForest
 WINDOW = {"hdfs": "30min", "openstack": "30s", "generic": "1min"}
 Z_THRESH = 3.0
 RARE_SHARE = 0.01  # a template seen in <1% of a dataset's lines counts as rare
-FEATURES = ["count", "warn_rate", "p95_latency", "rare_count"]
-SIGNAL_OF = {"count": "volume", "warn_rate": "error_rate", "p95_latency": "latency", "rare_count": "rare_template"}
+FEATURES = ["count", "warn_rate", "p95_latency", "rare_count", "cpu_mean", "mem_mean"]
+SIGNAL_OF = {"count": "volume", "warn_rate": "error_rate", "p95_latency": "latency", "rare_count": "rare_template",
+             "cpu_mean": "cpu", "mem_mean": "mem"}
+QUALITY = {"error_rate", "latency", "rare_template", "cpu", "mem"}
+# Trend detector ("rising before degradation"): over the last TREND_STEPS+1 windows, every step goes up
+# and the value ends >= TREND_RISE x where it started. Causal by construction (looks only backwards).
+TREND_FEATURES = ["warn_rate", "p95_latency", "cpu_mean", "mem_mean"]
+TREND_STEPS, TREND_RISE = 4, 1.5
 
 
 @dataclass
@@ -34,6 +40,8 @@ class AnomalyEvent:
     is_normal_spike: bool
     corr_keys: list = field(default_factory=list)
     evidence_lines: list = field(default_factory=list)
+    gate: str = ""     # BENIGN_SURGE | EARLY_WARNING | ANOMALY
+    reason: str = ""   # human-readable why (suppression checks, or which signals fired)
 
 
 def _robust_z(s: pd.Series) -> pd.Series:
@@ -77,7 +85,9 @@ def window_features(df: pd.DataFrame) -> pd.DataFrame:
             agg = sg.groupby("window").agg(count=("raw_line", "size"), warns=("is_warn", "sum"),
                                            p95_latency=("latency_ms", lambda x: x.quantile(0.95) if x.notna().any() else 0.0),
                                            rare_count=("is_rare", "sum"))
-            agg = agg.reindex(grid, fill_value=0)
+            res = sg.groupby("window")[["cpu_pct", "mem_pct"]].mean()  # null in Loghub -> 0, set by Fault Lab
+            agg = agg.join(res.rename(columns={"cpu_pct": "cpu_mean", "mem_pct": "mem_mean"}))
+            agg = agg.reindex(grid).fillna(0)
             agg["warn_rate"] = np.where(agg["count"] > 0, agg["warns"] / agg["count"].clip(lower=1), 0.0)
             agg = agg.assign(dataset=ds, service=svc, freq=freq).rename_axis("window").reset_index()
             out.append(agg)
@@ -100,6 +110,14 @@ def detect(df: pd.DataFrame, causal: bool | None = None) -> tuple[list[AnomalyEv
                 g[f"z_{f}"], g["warmup"] = _rolling_robust_z(g[f].astype(float))
             else:
                 g[f"z_{f}"] = _robust_z(g[f].astype(float))
+        trend = pd.Series([[] for _ in range(len(g))], index=g.index)
+        for f in TREND_FEATURES:
+            x = g[f].astype(float)
+            up = (x.diff() > 0).astype(int).rolling(TREND_STEPS).sum().eq(TREND_STEPS)
+            hit = up & (x > 0) & (x >= TREND_RISE * x.shift(TREND_STEPS))
+            for idx in g.index[hit]:
+                trend[idx] = trend[idx] + [f]
+        g["trend_features"] = trend
         parts.append(g)
     feats = pd.concat(parts, ignore_index=True)
 
@@ -119,6 +137,8 @@ def detect(df: pd.DataFrame, causal: bool | None = None) -> tuple[list[AnomalyEv
         for f in ("warn_rate", "rare_count"):
             if r[f] > 0 and nonzero_share.at[r.name, f] <= 0.2 and SIGNAL_OF[f] not in s:
                 s.append(SIGNAL_OF[f])
+        if r["trend_features"]:
+            s.append("trend")
         return s
 
     feats["signals"] = feats.apply(signals, axis=1)
@@ -132,11 +152,21 @@ def detect(df: pd.DataFrame, causal: bool | None = None) -> tuple[list[AnomalyEv
     events = []
     for i, r in feats[feats["candidate"]].iterrows():
         sig = r["signals"] or ["isolation_forest"]
-        volume_only = set(sig) <= {"volume", "isolation_forest"}
-        # Load is not failure: volume/IF-only stays a normal spike (or a sustained load shift if persistent).
-        normal = volume_only
-        quality = {"error_rate", "latency"} & set(sig)
-        severity = "high" if len(quality) == 2 or len(sig) >= 3 else "med" if (quality or r["persistent"]) else "low"
+        quality = QUALITY & set(sig)
+        # Normal-vs-Real gate. Load is not failure: volume/IF-only -> BENIGN_SURGE, with the checks that passed.
+        if quality:
+            gate = "ANOMALY"
+            reason = "quality signals: " + ", ".join(sorted(quality)) + ("; rising trend in " + ", ".join(r["trend_features"]) if r["trend_features"] else "")
+        elif "trend" in sig:
+            gate, reason = "EARLY_WARNING", "monotonic rise over last %d windows in: %s" % (TREND_STEPS + 1, ", ".join(r["trend_features"]))
+        else:
+            gate = "BENIGN_SURGE"
+            reason = ("volume z=%.1f, but error ratio stable (z=%.1f), latency stable (z=%.1f), "
+                      "no rare template, no rising trend" % (r["z_count"], r["z_warn_rate"], r["z_p95_latency"]))
+        normal = gate == "BENIGN_SURGE"
+        n_quality = len({"error_rate", "latency"} & quality) + len({"cpu", "mem"} & quality)
+        severity = ("high" if n_quality >= 2 or len(sig) >= 3 else
+                    "med" if (quality or gate == "EARLY_WARNING" or r["persistent"]) else "low")
         start = r["window"]
         end = start + pd.Timedelta(r["freq"])
         lines = df[(df["dataset"] == r["dataset"]) & (df["service"] == r["service"]) &
@@ -149,7 +179,7 @@ def detect(df: pd.DataFrame, causal: bool | None = None) -> tuple[list[AnomalyEv
             window_start=start.isoformat(), window_end=end.isoformat(), signal_type=sig,
             severity="low" if normal else severity, score=round(float(z_max), 2), is_normal_spike=bool(normal),
             corr_keys=lines["corr_key"].dropna().unique().tolist()[:10],
-            evidence_lines=ranked["raw_line"].head(5).tolist()))
+            evidence_lines=ranked["raw_line"].head(5).tolist(), gate=gate, reason=reason))
     return events, feats
 
 
