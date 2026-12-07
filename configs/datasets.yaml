@@ -1,0 +1,30 @@
+# Dataset registry. Paths are relative to DATA_DIR (default: ./data). Timestamps without a zone are read as UTC.
+hdfs_2k:
+  files: [samples/HDFS_2k.log]
+  format: hdfs
+  window: 30min          # 2k sample spans 38 h sparsely; 1-min windows would be ~all empty
+  templates_truth: samples/HDFS_2k.log_structured.csv
+openstack_2k:
+  files: [samples/OpenStack_2k.log]
+  format: openstack
+  window: 1min
+  templates_truth: samples/OpenStack_2k.log_structured.csv
+apache_2k:
+  files: [samples/Apache_2k.log]
+  format: apache
+  window: 30min
+  templates_truth: samples/Apache_2k.log_structured.csv
+hdfs:
+  files: [raw/HDFS_v1/HDFS.log]
+  format: hdfs
+  window: 1min
+  labels: {file: raw/HDFS_v1/preprocessed/anomaly_label.csv, kind: hdfs_blocks}
+openstack:
+  files: [raw/OpenStack/openstack_normal1.log, raw/OpenStack/openstack_normal2.log, raw/OpenStack/openstack_abnormal.log]
+  format: openstack
+  window: 1min
+  labels: {file: raw/OpenStack/anomaly_labels.txt, kind: instance_list}
+apache:
+  files: [raw/Apache/Apache.log]
+  format: apache
+  window: 60min

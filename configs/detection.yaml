@@ -1,0 +1,20 @@
+# Detection thresholds. CLAUDE.md: ask before changing these.
+window:
+  signals: [line_count, error_count, p95_latency_ms]
+  lookback: 12          # previous windows in the causal baseline
+  min_prior: 4          # fewer prior windows -> use the service's global baseline
+  z_threshold: 3.0
+  sigma_floor: 1.0      # stops a flat-zero baseline turning one line into an infinite z
+  severity: {med: 4.0, high: 6.0}
+session:
+  min_sessions: 50      # fewer sessions -> skip Isolation Forest (nothing to learn from)
+  train_ratio: 0.5      # half the sessions train (unlabelled), the other half = held-out test
+  split: random         # random (seeded) | chronological. HDFS_v1 is cut off mid-lifecycle: chronological
+                        # puts all truncated blocks in test (F1 0.08). Labels are per block, not per time.
+  n_estimators: 100
+  max_samples: 0.9999   # loglizer's HDFS setting
+  contamination: 0.03   # fixed prior (~HDFS anomaly rate), not tuned on test labels
+  random_state: 42
+  max_session_alerts: 300
+evidence:
+  max_lines: 5

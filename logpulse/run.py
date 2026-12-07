@@ -1,64 +1,67 @@
-"""Pipeline (CP1): parse -> metrics -> detect -> artifacts/<dataset>/. Logs real ms per stage."""
+"""Pipeline (agents 1-2 + metrics + eval). Usage: python -m logpulse.run --dataset hdfs_2k"""
 import argparse
 import json
 import time
-from pathlib import Path
 
 import pandas as pd
 
-from logpulse.detector import detect, warn_coverage
-from logpulse.parser import grouping_accuracy, parse, to_metrics
+from logpulse.agents.detector import detect
+from logpulse.agents.parser import parse_to_parquet, profile
+from logpulse.core import config
+from logpulse.core.schemas import RunSummary
+from logpulse.core.windows import baselines, compute_metrics
+from logpulse.eval.metrics import grouping_accuracy
+from logpulse.eval.run_eval import evaluate
 
-ROOT = Path(__file__).resolve().parent.parent
-DATASETS = {"hdfs": ROOT / "data" / "raw" / "HDFS_2k.log"}
-FREQ = "30min"
 
+def run(name: str, verbose: bool = False) -> RunSummary:
+    cfg, det = config.dataset(name), config.detection()
+    missing = [str(p) for p in cfg["files"] if not p.exists()]
+    if missing:
+        raise FileNotFoundError(f"missing {missing}: run `python scripts/download_data.py`")
+    out, ms = config.artifacts(name), {}
 
-def run(dataset: str = "hdfs", log_path: str | Path | None = None, out_dir: str | Path | None = None) -> dict:
-    log_path = Path(log_path or DATASETS[dataset])
-    out = Path(out_dir or ROOT / "artifacts" / dataset)
-    out.mkdir(parents=True, exist_ok=True)
-    ms = {}
+    def step(label, fn):
+        t = time.perf_counter()
+        r = fn()
+        ms[label] = round((time.perf_counter() - t) * 1000, 1)
+        if verbose:
+            print(f"[{label}] {ms[label]:.0f} ms")
+        return r
 
-    t = time.perf_counter()
-    events, n_failed = parse(log_path)
-    ms["parse"] = (time.perf_counter() - t) * 1000
-
-    t = time.perf_counter()
-    metrics = to_metrics(events, FREQ)
-    ms["metrics"] = (time.perf_counter() - t) * 1000
-
-    t = time.perf_counter()
-    alerts = detect(metrics, events, FREQ)
-    ms["detect"] = (time.perf_counter() - t) * 1000
-
-    events.to_parquet(out / "events.parquet", index=False)
+    stats = step("parse", lambda: parse_to_parquet(cfg["files"], cfg["format"], out))
+    prof = step("profile", lambda: profile(out, name, cfg["files"]))
+    (out / "profile.json").write_text(prof.model_dump_json(indent=2))
+    if verbose:
+        print(prof.model_dump_json(indent=2))
+    ev = out / "events.parquet"
+    metrics = step("metrics", lambda: compute_metrics(ev, cfg["window"]))
     metrics.to_parquet(out / "metrics.parquet", index=False)
-    (out / "anomalies.json").write_text(json.dumps(alerts, indent=2))
+    baselines(metrics).to_parquet(out / "baselines.parquet", index=False)
+    anomalies, scores = step("detect", lambda: detect(ev, metrics, cfg["window"], det))
+    (out / "anomalies.json").write_text(json.dumps([a.model_dump(mode="json") for a in anomalies], indent=1))
+    scores.to_parquet(out / "session_scores.parquet", index=False)
+    result = step("eval", lambda: evaluate(name, scores))
 
-    summary = {
-        "dataset": dataset, "log_path": str(log_path), "rows": len(events), "parse_failures": n_failed,
-        "templates": int(events["template_id"].nunique()), "windows": len(metrics), "window": FREQ,
-        "alerts": len(alerts),
-        "alerts_by_signal": {s: sum(a["signal"] == s for a in alerts) for s in ("line_count", "warn_count")},
-        "warn_lines": int((events["level"] != "INFO").sum() - n_failed),
-        "warn_coverage": round(warn_coverage(events, alerts), 3),
-        "ms": {k: round(v, 1) for k, v in ms.items()} | {"total": round(sum(ms.values()), 1)},
-    }
-    truth = log_path.with_name(log_path.name + "_structured.csv")
-    if truth.exists():  # Loghub ground-truth templates: used only to score Drain3, never as input
-        true_ids = pd.read_csv(truth)["EventId"]
-        ok = events[events["parse_ok"]]
-        # Line-aligned only when every line parsed; otherwise skip rather than report a wrong number.
-        summary["drain3_grouping_accuracy"] = (
-            round(grouping_accuracy(ok["template_id"], true_ids), 3) if len(ok) == len(true_ids) else None)
-    (out / "run_summary.json").write_text(json.dumps(summary, indent=2))
+    ga = None
+    if "templates_truth" in cfg and cfg["templates_truth"].exists():  # Loghub truth: scoring only, never input
+        truth = pd.read_csv(cfg["templates_truth"])["EventId"]
+        pred = pd.read_parquet(ev, columns=["template_id"])["template_id"]
+        ga = round(grouping_accuracy(pred, truth), 4) if len(pred) == len(truth) else None
+
+    summary = RunSummary(
+        dataset=name, rows=stats["rows"], parse_failures=stats["parse_failures"], templates=stats["templates"],
+        windows=len(metrics), window=cfg["window"],
+        anomalies_window=sum(a.kind == "window" for a in anomalies),
+        anomalies_session_flagged=int(scores["is_anomaly"].sum()) if not scores.empty else 0,
+        anomalies_in_json=len(anomalies), grouping_accuracy=ga, eval=result,
+        ms=ms | {"total": round(sum(ms.values()), 1)})
+    (out / "run_summary.json").write_text(summary.model_dump_json(indent=2))
     return summary
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", default="hdfs", choices=sorted(DATASETS))
-    ap.add_argument("--log", help="override log path (e.g. organiser data)")
-    args = ap.parse_args()
-    print(json.dumps(run(args.dataset, args.log), indent=2))
+    ap.add_argument("--dataset", default="hdfs_2k", choices=sorted(config.datasets()))
+    s = run(ap.parse_args().dataset, verbose=True)
+    print(s.model_dump_json(indent=2))

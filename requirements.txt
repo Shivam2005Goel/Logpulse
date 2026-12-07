@@ -9,3 +9,7 @@ cachetools==5.5.2
 jsonpickle==1.5.1
 pytest==9.0.2
 ruff==0.17.6
+pydantic==2.13.4
+PyYAML==6.0.3
+python-dotenv==1.2.2
+requests==2.34.2
