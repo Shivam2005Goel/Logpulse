@@ -44,7 +44,43 @@ except Exception as e:  # noqa: BLE001 — demo must never crash: show the error
 st.sidebar.markdown("**Pipeline latency (ms)**")
 st.sidebar.table(pd.Series(summary["ms"], name="ms"))
 
-tab_over, tab_anom, tab_eval, tab_cp = st.tabs(["Overview", "Anomalies", "Evaluation", "Checkpoint"])
+tab_over, tab_anom, tab_eval, tab_corr, tab_cp = st.tabs(
+    ["Overview", "Anomalies", "Evaluation", "Correlation", "Checkpoint"])
+
+with tab_corr:  # phase 7: incidents + NetworkX graph pictures (scripts/draw_incidents.py)
+    rep = config.ROOT / "reports"
+    pics = [rep / f"{name}_service_map.png", rep / f"{name}_incident.png"]
+    try:
+        if st.button("Re-run correlation (NetworkX)") or not (out / "correlation.json").exists():
+            from logpulse.agents.correlator import correlate
+            with st.spinner("Correlating anomalies into incidents…"):
+                correlate(name, prefer="networkx")
+            for p in pics:
+                p.unlink(missing_ok=True)
+        if not all(p.exists() for p in pics):
+            from scripts.draw_incidents import main as draw
+            with st.spinner("Drawing graphs…"):
+                draw(name)
+        corr = json.loads((out / "correlation.json").read_text())
+        incs = json.loads((out / "incidents.json").read_text())
+        k = st.columns(5)
+        k[0].metric("Anomalies", corr["anomalies"])
+        k[1].metric("Incidents", corr["incidents"], f"{corr['compression']}× fewer", delta_color="off")
+        k[2].metric("Largest incident", corr["largest_incident"])
+        k[3].metric("Label purity", corr.get("label_purity") or "n/a",
+                    help="HDFS only: share of an incident's labelled blocks with its majority label "
+                         f"(one-big-incident reference: {corr.get('label_purity_one_incident')})")
+        k[4].metric("Graph backend", corr["backend"], f"{sum(corr['ms'].values()):.0f} ms", delta_color="off")
+        g1, g2 = st.columns(2)
+        g1.image(str(pics[0]), caption="Service map: size = anomalies, edge = shared blocks, red = root cause")
+        g2.image(str(pics[1]), caption="One incident as a graph: black ring = root cause")
+        st.subheader("Incidents")
+        st.dataframe(pd.DataFrame([{"id": i["id"], "severity": i["severity"], "anomalies": len(i["anomaly_ids"]),
+                                    "services": len(i["services"]), "root cause": i["root_cause_service"],
+                                    "start": i["start"], "end": i["end"]} for i in incs]),
+                     hide_index=True, use_container_width=True)
+    except Exception as e:  # noqa: BLE001 — demo must never crash
+        st.error(f"Correlation view unavailable for `{name}`: {e}")
 
 with tab_over:
     c = st.columns(6)

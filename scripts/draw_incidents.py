@@ -25,7 +25,7 @@ def short(s: str) -> str:
     return s.replace("dfs.", "").replace("DataNode$", "DN.")
 
 
-def main(name: str) -> None:
+def main(name: str):
     out, rep = config.artifacts(name), config.ROOT / "reports"
     anoms = [Anomaly(**a) for a in json.loads((out / "anomalies.json").read_text())]
     incs = json.loads((out / "incidents.json").read_text())
@@ -88,6 +88,7 @@ def main(name: str) -> None:
     plt.savefig(p2, dpi=130, bbox_inches="tight")
     plt.close()
     print(p1, p2, sep="\n")
+    return p1, p2
 
 
 if __name__ == "__main__":
