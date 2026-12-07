@@ -63,6 +63,11 @@ The parser picks a regex by dataset (`hdfs`, `openstack`) and falls back to a ge
 **Spike-vs-anomaly filter (revised at CP1, see DEFENSE #2):** volume / IsolationForest signals on their own are **always** `is_normal_spike: true`. That covers a one-window burst, and a persistent one is a load shift. A *real* anomaly needs a **quality signal**: error/WARN rate, latency or rare template. Persistence (≥ 2 consecutive windows) and multiple signals raise severity. Sparse-baseline rule: if WARN or rare-template lines show up in ≤ 20% of a service's windows, any non-zero value fires.
 *Why the change:* the original "persists OR second signal" rule promoted 69 volume-only windows in HDFS_2k to "real". The Loghub sample is unevenly sampled in time, so it has long dense stretches that look like sustained volume.
 
+**Gate labels (M2, hybrid upgrade):** each AnomalyEvent also carries `gate` and `reason` (additive fields, nothing renamed):
+- `BENIGN_SURGE`: the volume is high, but **all** of these hold: error ratio stable, p95 latency stable, no rare/novel template, no rising trend. It is suppressed (`is_normal_spike: true`), and `reason` lists each check that passed.
+- `EARLY_WARNING`: only a **trend** signal fires. Over the last 5 windows, error rate / p95 latency / cpu / mem rise monotonically (≥ 4 of 4 steps up) by ≥ 50% over the start of the run. This is "rising before degradation".
+- `ANOMALY`: a quality signal fires (error rate, latency, rare template).
+
 ## 6. LangGraph state & 5 agents
 `LogPulseState(TypedDict)`: `dataset, dataset_path, offline_mode, logs_path, baseline_metrics, anomalies: list[AnomalyEvent], graph_payload, predictions, recommendations, telemetry: list[{agent, ms, provider}]`
 1. **Ingest/Parser:** raw → parquet + baselines per service.
@@ -88,6 +93,30 @@ Groq handles natural-language Q&A and short explanations. Gemini handles the roo
 
 ## 10. Ownership (names TBD)
 A: parser + parquet + mock fixture → integration/Docker · B: detector + spike filter + evaluator · C: GraphStore + correlator (+ Neo4j) · D: LLM router + fallback + telemetry → Predictor + Advisor · E: Streamlit tabs + Offline toggle → pitch.
+
+## 11. Hybrid upgrades (adopted from `Problem Statement/diffplan.md`, 2026-12-07)
+Stack unchanged: Streamlit, pandas/Parquet, regex templates, LangGraph, NetworkX-first `GraphStore` with optional Neo4j. **No** React / FastAPI / DuckDB / Drain3. All 5 role branches stay as they are. The 15:00 M1 freeze is unaffected: everything below lands after M1.
+
+**11.1 Fault Lab** (`data/faultlab/`, owner TBD, suggest Dev A/C). This is a synthetic multi-service log + metric generator in **OpenStack line format**, so `parser.py` ingests it unchanged. Metrics go inline: `cpu: 41.2 mem: 63.0 time: 0.25`. The parser needs a 2-line addition for `cpu:`/`mem:`. It has 4 scenarios, one file each: `data/faultlab/<scenario>.log` plus `data/faultlab/<scenario>.ground_truth.json`. The evaluator picks both up automatically.
+| scenario | type | signal before failure |
+|---|---|---|
+| `memory_leak` | failure | mem climbs over ~20 min → GC WARNs → OOM ERROR |
+| `db_pool_cascade` | failure | db WARN timeouts → payments → orders → gateway 5xx (root cause = db) |
+| `slow_dependency` | failure | p95 latency climbs → timeouts → outage |
+| `flash_sale` | **benign** | 5× volume, flat error ratio, flat latency → **must not alert** |
+
+`ground_truth.json` contract (Role 2's evaluator reads it):
+```json
+[{"scenario": "memory_leak", "type": "failure", "onset": "<ISO UTC>", "failure_time": "<ISO UTC>",
+  "root_cause_service": "orders", "affected_services": ["orders", "gateway"]},
+ {"scenario": "flash_sale", "type": "benign", "start": "<ISO UTC>", "end": "<ISO UTC>"}]
+```
+
+**11.2 Role 2 Scorecard** (`python -m logpulse.evaluate`). Rows: Causal vs Global baseline, and **LogPulse vs a Naive Volume Threshold** (alert when the line count is > mean + 3σ). Columns: precision, recall, incidents caught early, median lead time, **benign-surge false alarms**, suppression rate. If a `ground_truth.json` sits next to the log, it is used; otherwise the weak labels from §2.
+
+**11.3 Day 2 Verifier + runbooks** (Dev D). A deterministic Verifier node: every Advisor claim must cite `event_id`s that exist in state → UI badge **"Verified: N/N claims grounded"**. Uncited claims are dropped or rewritten (max 2 retries). `runbooks/*.md` are structured as Investigate / Mitigate / Monitor and keyed by signal × service. They are used directly in Offline Mode. We recommend actions only; nothing is executed.
+
+**11.4 UI polish** (Dev E, post-M1): a dark ops-room theme (`.streamlit/config.toml` + CSS), KPI cards (Alert Compression = lines → real anomalies, Benign Spikes Suppressed, Lead Time, Pipeline Latency), a horizontal Glass-Box Agent Trace bar from `telemetry`, Plotly shaded baseline bands, and on Day 2 a Time-Machine Replay slider that re-runs detection up to time T.
 
 ## Judge moment
 Load HDFS (then OpenStack) live. The dashboard flags anomalous windows **before** the labelled failure lines, with the exact evidence lines, while the benign spike is marked "normal". The pyvis graph points to `nova-compute` as the root cause. The Advisor answers *"Why did nova-api slow down and what should I do?"*. Then we flip **Force Offline** and it still answers cleanly through the rule fallback.
